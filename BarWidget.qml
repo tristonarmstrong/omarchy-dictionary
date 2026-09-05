@@ -18,8 +18,18 @@ BarWidget {
   //      every state the bar contract expects.
   readonly property bool opened: panelLoader.item ? panelLoader.item.opened === true : false
 
+  // Panel lazy-load state: the panel (and its bundled wordlist) is built on
+  // first use so the shell does not keep it resident at startup.
+  property bool deferredOpen: false
+  property string pendingSearch: ""
+
   function open() {
-    if (panelLoader.item) panelLoader.item.open()
+    if (panelLoader.item) {
+      panelLoader.item.open()
+    } else {
+      root.deferredOpen = true
+      panelLoader.active = true
+    }
   }
 
   function close() {
@@ -27,7 +37,12 @@ BarWidget {
   }
 
   function togglePanel() {
-    if (panelLoader.item) panelLoader.item.toggle()
+    if (panelLoader.item) {
+      panelLoader.item.toggle()
+    } else {
+      root.deferredOpen = true
+      panelLoader.active = true
+    }
   }
 
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
@@ -38,6 +53,9 @@ BarWidget {
   function search(word) {
     if (panelLoader.item && typeof panelLoader.item.search === "function") {
       panelLoader.item.search(word || "")
+    } else {
+      root.pendingSearch = word || ""
+      panelLoader.active = true
     }
   }
 
@@ -175,12 +193,21 @@ BarWidget {
 
   Loader {
     id: panelLoader
-    active: true
+    active: false
     source: Qt.resolvedUrl("Panel.qml")
     visible: false
     onLoaded: {
       root.injectPanel()
       Qt.callLater(root.injectPanel)
+      if (root.deferredOpen) {
+        root.deferredOpen = false
+        panelLoader.item.open()
+      }
+      if (root.pendingSearch !== "") {
+        var word = root.pendingSearch
+        root.pendingSearch = ""
+        if (typeof panelLoader.item.search === "function") panelLoader.item.search(word)
+      }
     }
   }
 
