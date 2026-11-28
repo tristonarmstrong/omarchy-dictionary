@@ -28,6 +28,32 @@ install 25/25. All must be green before a push.
   the real `data/webster` buckets. A real-data smoke check is manual:
   `gzip -dc data/webster/<bucket>.json.gz | <adapter parse>`.
 
+## Testing a PR side by side with the live plugin
+
+Since the live plugin dir is a clone, checking out a PR there swaps out the
+production plugin. To run a PR next to it instead:
+
+```bash
+D=~/.config/omarchy/plugins/tristonarmstrong.dictionary-pr<N>
+git clone https://github.com/tristonarmstrong/omarchy-dictionary.git "$D"
+cd "$D" && git fetch origin pull/<N>/head:pr-<N> && git checkout pr-<N>
+sed -i 's/"tristonarmstrong\.dictionary"/"tristonarmstrong.dictionary-pr<N>"/g' \
+  manifest.json Panel.qml BarWidget.qml
+omarchy plugin enable tristonarmstrong.dictionary-pr<N> --section centerEnd
+```
+
+- The rename is needed: `moduleName`/`ipcTarget` in `Panel.qml` and
+  `BarWidget.qml` plus the manifest `id` must all be unique, or the two
+  copies collide. Optionally change the panel title so they're tellable apart.
+- **Open the test copy from its bar icon, not Super+D.**
+  `scripts/omarchy-dictionary-lookup` hardcodes `tristonarmstrong.dictionary`,
+  so the hotkey always drives the production copy. Don't click "Install" in
+  the test copy's footer — it would overwrite `~/.local/bin/` with the PR's
+  script.
+- An already-open panel does **not** pick up edits to `Panel.qml`; run
+  `omarchy restart shell` after changing it.
+- Remove with `omarchy plugin remove tristonarmstrong.dictionary-pr<N>`.
+
 ## Dictionary adapters are the one real architecture here
 
 Dictionary sources are pluggable **adapters**, not branches. An adapter is a
