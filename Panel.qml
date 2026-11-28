@@ -788,6 +788,9 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.3)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
+                // Long queries would otherwise run past the panel edge.
+                width: parent.width - Style.space(18) - parent.spacing
+                elide: Text.ElideMiddle
                 anchors.verticalCenter: parent.verticalCenter
               }
             }
