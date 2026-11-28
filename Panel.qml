@@ -808,7 +808,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
@@ -852,7 +852,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
@@ -880,7 +880,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
