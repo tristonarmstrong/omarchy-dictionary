@@ -195,6 +195,9 @@ Panel {
       root.copyNotice = "copied definition to clipboard"
     }
     copyResetTimer.restart()
+    // The copy Button takes focus on click, which leaves keyCatcher blocked
+    // (Esc/Tab dead). Hand focus back to the field, same as clearButton.
+    root.refreshFocus()
     return true
   }
 
@@ -925,13 +928,16 @@ Column {
             width: parent.width
             implicitHeight: Math.max(wordRow.implicitHeight, copyEntryBtn.implicitHeight)
 
-            Row {
+            // Headword on its own line, phonetic + source tag underneath.
+            // Everything is capped to the space left of the copy button so a
+            // long word, IPA string, or source label can't overflow the row.
+            Column {
               id: wordRow
               anchors.left: parent.left
               anchors.right: copyEntryBtn.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(10)
+              spacing: Style.space(2)
 
               TextEdit {
                 id: wordText
@@ -947,34 +953,50 @@ Column {
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.display
                 font.bold: true
-                anchors.verticalCenter: parent.verticalCenter
+                // TextEdit can't elide; wrap long headwords instead.
+                width: parent.width
+                wrapMode: TextEdit.WrapAnywhere
                 Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
               }
 
-              Text {
-                id: phoneticLabel
-                text: root.entryPhonetic()
-                textFormat: Text.PlainText
-                color: Qt.darker(root.contentForeground, 1.3)
-                font.family: root.contentFontFamily
-                font.pixelSize: Style.font.body
-                font.italic: true
-                anchors.verticalCenter: parent.verticalCenter
-                visible: text !== ""
-              }
+              Row {
+                id: metaRow
+                width: parent.width
+                spacing: Style.space(10)
+                // Check the text, not the children's visible: a child of a
+                // hidden Row reports visible=false, so that would never recover.
+                visible: phoneticLabel.text !== "" || sourceTag.text !== ""
 
-              // Small muted source tag (e.g. "Wiktionary") to make it obvious
-              // which data source filled the panel.
-              Text {
-                id: sourceTag
-                text: root.entry ? Model.sourceLabel(entry) : ""
-                textFormat: Text.PlainText
-                color: Qt.darker(root.contentForeground, 1.55)
-                font.family: root.contentFontFamily
-                font.pixelSize: Style.font.caption
-                font.italic: true
-                anchors.verticalCenter: parent.verticalCenter
-                visible: text !== ""
+                Text {
+                  id: phoneticLabel
+                  text: root.entryPhonetic()
+                  textFormat: Text.PlainText
+                  color: Qt.darker(root.contentForeground, 1.3)
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.body
+                  font.italic: true
+                  elide: Text.ElideRight
+                  width: Math.min(implicitWidth, Math.max(0, metaRow.width
+                    - (sourceTag.visible ? sourceTag.width + metaRow.spacing : 0)))
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: text !== ""
+                }
+
+                // Small muted source tag (e.g. "Wiktionary") to make it obvious
+                // which data source filled the panel.
+                Text {
+                  id: sourceTag
+                  text: root.entry ? Model.sourceLabel(entry) : ""
+                  textFormat: Text.PlainText
+                  color: Qt.darker(root.contentForeground, 1.55)
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.italic: true
+                  elide: Text.ElideRight
+                  width: Math.min(implicitWidth, metaRow.width)
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: text !== ""
+                }
               }
             }
 
