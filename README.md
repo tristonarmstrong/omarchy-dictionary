@@ -91,11 +91,14 @@ they match, so the prompt doesn't reappear after a shell restart. If the
 bundled script ever changes, the footer returns to offer the update.
 The script reads the
 Wayland primary selection (highlighted text), falls back to the clipboard
-if empty, extracts the first word, and opens the dictionary panel with that
-word pre-filled. With nothing selected it just opens the empty panel.
+if empty, and opens the dictionary panel with the selection pre-filled.
+Short phrases are looked up whole, so idioms like `yak shaving` or
+`kick the bucket` resolve. Surrounding quotes and punctuation are trimmed,
+and anything longer than six words or containing inner punctuation falls
+back to its first word. With nothing selected it just opens the empty panel.
 
 Word extraction is script-agnostic — Chinese, Japanese, Korean, Greek,
-Cyrillic, Arabic and accented Latin all work. Note that CJK and Thai have no
+Cyrillic, Arabic, Devanagari and accented Latin all work. Note that CJK and Thai have no
 word delimiters, so a selection spanning several terms is sent as one string
 and will miss; highlight the single term you want.
 
