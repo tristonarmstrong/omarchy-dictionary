@@ -52,8 +52,8 @@ test("single word passes through unchanged", () => {
   assert.strictEqual(callExtractWord("cat"), "cat");
 });
 
-test("takes the first word of a multi-word selection", () => {
-  assert.strictEqual(callExtractWord("hello world"), "hello");
+test("passes a short multi-word selection through whole (issue #16)", () => {
+  assert.strictEqual(callExtractWord("yak shaving"), "yak shaving");
 });
 
 test("preserves uppercase letters", () => {
@@ -61,7 +61,7 @@ test("preserves uppercase letters", () => {
 });
 
 test("preserves mixed case", () => {
-  assert.strictEqual(callExtractWord("iPhone Review"), "iPhone");
+  assert.strictEqual(callExtractWord("iPhone Review"), "iPhone Review");
 });
 
 group("extract_word — punctuation stripping");
@@ -78,16 +78,55 @@ test("strips both ends and keeps the word", () => {
   assert.strictEqual(callExtractWord("...serendipity..."), "serendipity");
 });
 
-test("skips leading digits and grabs the word after", () => {
-  assert.strictEqual(callExtractWord("404 not found"), "not");
+test("trims leading digits and keeps the phrase after", () => {
+  assert.strictEqual(callExtractWord("404 not found"), "not found");
 });
 
-test("handles dashes by taking the first alphabetic run", () => {
-  assert.strictEqual(callExtractWord("well-known"), "well");
+test("keeps hyphenated words whole", () => {
+  assert.strictEqual(callExtractWord("well-known"), "well-known");
 });
 
-test("handles apostrophes by splitting", () => {
-  assert.strictEqual(callExtractWord("don't stop"), "don");
+test("keeps apostrophes inside words", () => {
+  assert.strictEqual(callExtractWord("don't stop"), "don't stop");
+});
+
+group("extract_word — phrases (issue #16)");
+
+test("strips surrounding quotes from a phrase", () => {
+  assert.strictEqual(callExtractWord("\u201cyak shaving\u201d"), "yak shaving");
+});
+
+test("collapses newlines and repeated spaces", () => {
+  assert.strictEqual(callExtractWord("kick the\n   bucket"), "kick the bucket");
+});
+
+test("trims trailing sentence punctuation", () => {
+  assert.strictEqual(callExtractWord("kick the bucket."), "kick the bucket");
+});
+
+test("allows apostrophes at a word's edge", () => {
+  assert.strictEqual(callExtractWord("rock \u2019n\u2019 roll"), "rock \u2019n\u2019 roll");
+});
+
+test("six words is still a phrase", () => {
+  assert.strictEqual(callExtractWord("the quick brown fox jumps over"), "the quick brown fox jumps over");
+});
+
+test("seven words falls back to the first word", () => {
+  assert.strictEqual(callExtractWord("the quick brown fox jumps over it"), "the");
+});
+
+test("over 64 characters falls back to the first word", () => {
+  var long = "pneumonoultramicroscopicsilicovolcanoconiosis supercalifragilistic";
+  assert.strictEqual(callExtractWord(long), "pneumonoultramicroscopicsilicovolcanoconiosis");
+});
+
+test("inner punctuation falls back to the first word", () => {
+  assert.strictEqual(callExtractWord("hello, world"), "hello");
+});
+
+test("inner digits fall back to the first word", () => {
+  assert.strictEqual(callExtractWord("iPhone 15 Pro"), "iPhone");
 });
 
 group("extract_word — edge cases");
@@ -108,10 +147,8 @@ test("whitespace-only returns empty", () => {
   assert.strictEqual(callExtractWord("   "), "");
 });
 
-test("unicode letters are excluded (script targets ASCII)", () => {
-  // café's "fé" has accented chars — grep -oP '[a-zA-Z]+' will stop at é
-  // because é is not in [a-zA-Z]. Verify the contract: ASCII letters only.
-  assert.strictEqual(callExtractWord("café"), "caf");
+test("digits are not letters", () => {
+  assert.strictEqual(callExtractWord("123"), "");
 });
 
 // ── wayland_display helper tests ─────────────────────────────────────────────
@@ -200,8 +237,13 @@ function callMainFlow(selectionValue) {
 group("main flow — IPC dispatch");
 
 test("with a selection: calls 'search' with the extracted word", () => {
-  var result = callMainFlow("hello world");
+  var result = callMainFlow("hello!");
   assert.strictEqual(result, "-q tristonarmstrong.dictionary search hello");
+});
+
+test("with a phrase selection: calls 'search' with the whole phrase", () => {
+  var result = callMainFlow("yak shaving");
+  assert.strictEqual(result, "-q tristonarmstrong.dictionary search yak shaving");
 });
 
 test("with punctuation-only selection: calls 'toggle' to open empty popup", () => {
@@ -216,6 +258,102 @@ test("with empty selection: calls 'toggle' to open empty popup", () => {
 
 test("with whitespace-only selection: calls 'toggle'", () => {
   var result = callMainFlow("   ");
+  assert.strictEqual(result, "-q tristonarmstrong.dictionary toggle");
+});
+
+group("extract_word — non-Latin scripts");
+
+test("Chinese term is returned whole", () => {
+  assert.strictEqual(callExtractWord("字典"), "字典");
+});
+
+test("Japanese term is returned whole", () => {
+  assert.strictEqual(callExtractWord("日本語"), "日本語");
+});
+
+test("kana is matched, not just Han", () => {
+  assert.strictEqual(callExtractWord("ひらがな"), "ひらがな");
+});
+
+test("Korean term is returned whole", () => {
+  assert.strictEqual(callExtractWord("한글"), "한글");
+});
+
+test("Cyrillic term is returned whole", () => {
+  assert.strictEqual(callExtractWord("слово"), "слово");
+});
+
+test("Greek term is returned whole", () => {
+  assert.strictEqual(callExtractWord("λόγος"), "λόγος");
+});
+
+test("Arabic term is returned whole", () => {
+  assert.strictEqual(callExtractWord("قاموس"), "قاموس");
+});
+
+test("accented Latin is no longer truncated", () => {
+  assert.strictEqual(callExtractWord("café"), "café");
+});
+
+group("extract_word — CJK punctuation splits terms");
+
+test("corner brackets are separators", () => {
+  assert.strictEqual(callExtractWord("「字典」的用法"), "字典");
+});
+
+test("fullwidth parentheses are separators", () => {
+  assert.strictEqual(callExtractWord("（漢字）"), "漢字");
+});
+
+test("ideographic comma is a separator", () => {
+  assert.strictEqual(callExtractWord("字典、辭典"), "字典");
+});
+
+test("katakana middle dot is a separator", () => {
+  assert.strictEqual(callExtractWord("アンドレ・ジード"), "アンドレ");
+});
+
+test("prolonged sound mark stays inside the word (U+30FC is Lm)", () => {
+  assert.strictEqual(callExtractWord("コーヒー"), "コーヒー");
+});
+
+test("CJK punctuation alone yields nothing", () => {
+  assert.strictEqual(callExtractWord("、。「」"), "");
+});
+
+group("extract_word — first run wins regardless of script");
+
+test("CJK before ASCII is a two-word phrase", () => {
+  assert.strictEqual(callExtractWord("查詢 dictionary"), "查詢 dictionary");
+});
+
+test("ASCII before CJK is a two-word phrase", () => {
+  assert.strictEqual(callExtractWord("dictionary 查詢"), "dictionary 查詢");
+});
+
+test("Devanagari keeps its combining vowel signs", () => {
+  assert.strictEqual(callExtractWord("\u0939\u093f\u0928\u094d\u0926\u0940"), "\u0939\u093f\u0928\u094d\u0926\u0940");
+});
+
+group("main flow — non-Latin dispatch");
+
+test("with a Chinese selection: calls 'search' with the term", () => {
+  var result = callMainFlow("字典");
+  assert.strictEqual(result, "-q tristonarmstrong.dictionary search 字典");
+});
+
+test("with a short mixed selection: searches it as a phrase", () => {
+  var result = callMainFlow("查詢 dictionary 這個字");
+  assert.strictEqual(result, "-q tristonarmstrong.dictionary search 查詢 dictionary 這個字");
+});
+
+test("with a mixed selection containing CJK punctuation: searches the first term", () => {
+  var result = callMainFlow("查詢、dictionary");
+  assert.strictEqual(result, "-q tristonarmstrong.dictionary search 查詢");
+});
+
+test("with CJK punctuation only: calls 'toggle'", () => {
+  var result = callMainFlow("、。「」");
   assert.strictEqual(result, "-q tristonarmstrong.dictionary toggle");
 });
 

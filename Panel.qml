@@ -103,13 +103,114 @@ Panel {
   // clobber isAutoMatched and originalQuery mid-fetch).
   property bool programmaticEdit: false
 
+  // ---- Adapter chain. Model.adaptersFor(language) returns the ordered list
+  //      of dictionary sources for the current language — e.g. English
+  //      resolves to [webster1913, wiktionary], offline-first with a network
+  //      fallback. The panel tries the chain in order; the first ok result
+  //      wins and any other outcome advances to the next adapter. Adding a
+  //      future source is a new adapter plus one line in Model.js.
+  property var adapterQueue: []
+  property int adapterIndex: 0
+
+  // True once the hotkey script is confirmed installed — "installed" after
+  // a successful click-to-install this session, "up-to-date" when the
+  // startup check found the installed copy identical. Drives the footer
+  // visibility below so the prompt dismisses itself after install
+  // (issue #9).
+  readonly property bool hotkeyScriptInstalled: {
+    if (!root.hostWidget) return false
+    var s = root.hostWidget.installStatus
+    return s === "installed" || s === "up-to-date"
+  }
+
   readonly property color contentForeground: bar ? bar.foreground : Color.foreground
   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
 
   readonly property string heroSummary: entry ? Model.summaryLabel(entry) : ""
+  // Build tag shown in the popup's bottom-right corner so we can visually
+  // confirm which build is loaded. Bump to "v0.2-dev" when iterating.
+  readonly property string buildVersion: "v0.2"
   readonly property int panelWidth: Style.space(420)
   readonly property int panelMaxHeight: Style.space(620)
   readonly property int searchDelayMs: 250
+
+  // Bundled offline dictionary data (data/webster). Same URL-to-path
+  // treatment as BarWidget's scriptPath: Qt.resolvedUrl returns a
+  // percent-encoded file:// URL, so strip the scheme and decode it back
+  // into a real filesystem path for the lookup process.
+  readonly property string dataDir: {
+    var url = String(Qt.resolvedUrl("data/webster"))
+    var raw = url.replace(/^file:\/\//, "/")
+    try { return decodeURIComponent(raw) } catch (e) { return raw }
+  }
+
+  // ---- Clipboard state & feedback
+  property bool entryCopied: false
+  property string copiedDefKey: ""
+  property string copyNotice: ""
+
+  Timer {
+    id: copyResetTimer
+    interval: 1800
+    repeat: false
+    onTriggered: {
+      root.entryCopied = false
+      root.copiedDefKey = ""
+      root.copyNotice = ""
+    }
+  }
+
+  function copyToClipboard(text, isEntry, defKey) {
+    var s = String(text || "").trim()
+    if (!s) return false
+
+    try {
+      if (typeof Quickshell !== "undefined" && Quickshell.clipboardText !== undefined) {
+        Quickshell.clipboardText = s
+      }
+    } catch (e1) {}
+
+    try {
+      if (typeof Quickshell !== "undefined" && typeof Quickshell.execDetached === "function") {
+        Quickshell.execDetached(["wl-copy", "--", s])
+      }
+    } catch (e2) {}
+
+    try {
+      if (clipboardProxy) {
+        clipboardProxy.text = s
+        clipboardProxy.selectAll()
+        clipboardProxy.copy()
+        clipboardProxy.deselect()
+      }
+    } catch (e3) {}
+
+    if (isEntry) {
+      root.entryCopied = true
+      root.copiedDefKey = ""
+      root.copyNotice = "copied entry to clipboard"
+    } else if (defKey !== undefined) {
+      root.entryCopied = false
+      root.copiedDefKey = defKey
+      root.copyNotice = "copied definition to clipboard"
+    }
+    copyResetTimer.restart()
+    // The copy Button takes focus on click, which leaves keyCatcher blocked
+    // (Esc/Tab dead). Hand focus back to the field, same as clearButton.
+    root.refreshFocus()
+    return true
+  }
+
+  function copyEntry() {
+    if (!root.entry) return false
+    var text = Model.formatEntryText(root.entry)
+    return root.copyToClipboard(text, true)
+  }
+
+  function copyDefinition(word, partOfSpeech, definition, example, defKey) {
+    var text = Model.formatSingleDefinition(word, partOfSpeech, definition, example)
+    return root.copyToClipboard(text, false, defKey)
+  }
 
   // ---- Reset all result-related state back to idle. Called from search(),
   //      runLookup(), applyEdited(), and the language-change handler.
@@ -121,12 +222,18 @@ Panel {
     root.suggestions = []
     root.originalQuery = ""
     root.isAutoMatched = false
+    root.entryCopied = false
+    root.copiedDefKey = ""
+    root.copyNotice = ""
   }
 
-  // Inject the bundled wordlist into Model.js so fuzzyMatch() can use it.
+  // Inject the bundled wordlist into Model.js so fuzzyMatch() can use it,
+  // and the bundled offline data dir so the local adapter can find it.
   Component.onCompleted: {
     if (typeof Model.setWordlist === "function" && typeof Wordlist.ENGLISH_WORDLIST !== "undefined")
       Model.setWordlist(Wordlist.ENGLISH_WORDLIST)
+    if (typeof Model.setDataDir === "function")
+      Model.setDataDir(root.dataDir)
   }
 
   // ---- Bindings need the source data checked before any property
@@ -157,8 +264,9 @@ Panel {
 
   // ---- Lookup. The active query is the one in the field; if it changes
   //      while a request is in flight we kill the running process so a
-  //      stale response can't overwrite the newer one. Curl writes JSON to
-  //      stdout; we parse it once on completion.
+  //      stale response can't overwrite the newer one. Each adapter writes
+  //      to stdout; we parse it once on completion and advance down the
+  //      chain until one succeeds.
   function runLookup() {
     var q = String(searchField.text || "").trim()
     root.query = q
@@ -167,16 +275,95 @@ Panel {
       root.resetResults()
       return
     }
-    var args = Model.lookupArgs(q, root.language)
-    if (args.length === 0) return
+    root.adapterQueue = (typeof Model.adaptersFor === "function")
+      ? Model.adaptersFor(root.language) : []
+    root.adapterIndex = 0
 
     root.status = "loading"
     root.statusMessage = ""
     root.resetResults()
     root.status = "loading"
-    if (lookupProc.running) lookupProc.running = false
-    lookupProc.command = args
-    lookupProc.running = true
+    runAdapter()
+  }
+
+  // Run the current adapter in the chain. Adapters whose argsFor() yields
+  // no argv (e.g. the local adapter with no data dir, or an empty query)
+  // are skipped without touching the process.
+  function runAdapter() {
+    while (root.adapterIndex < root.adapterQueue.length) {
+      var adapter = root.adapterQueue[root.adapterIndex]
+      var args = []
+      try {
+        args = adapter.argsFor(root.query, root.language) || []
+      } catch (e) {
+        console.warn("omarchy-dictionary: adapter", adapter && adapter.id, "argsFor failed:", e)
+      }
+      if (args.length > 0) {
+        if (lookupProc.running) lookupProc.running = false
+        lookupProc.command = args
+        lookupProc.running = true
+        return
+      }
+      root.adapterIndex++
+    }
+    // No adapter could even start — handle as an exhausted chain.
+    onAdapterChainExhausted({ ok: false, kind: "error", error: "no dictionary source available" })
+  }
+
+  // Advance to the next adapter in the chain. Returns true when another
+  // adapter started; false when the chain is exhausted.
+  function tryNextAdapter() {
+    root.adapterIndex++
+    if (root.adapterIndex < root.adapterQueue.length) {
+      runAdapter()
+      return true
+    }
+    return false
+  }
+
+  // The whole chain failed. `result` is the last adapter's outcome and
+  // drives the same end states a single-source lookup used to produce:
+  // notfound-ish results get fuzzy recovery, anything else is an error.
+  function onAdapterChainExhausted(result) {
+    root.entry = null
+    if (result && (result.kind === "notfound" || result.kind === "invalid" || result.kind === "empty")) {
+      if (root.isAutoMatched) {
+        // Recovery round tripped without finding a working word —
+        // don't loop, just show the notfound state.
+        root.originalQuery = ""
+        root.isAutoMatched = false
+        root.status = "notfound"
+        root.statusMessage = "no definition found"
+        return
+      }
+      root.originalQuery = root.query
+      var fuzzy = Model.fuzzyMatch(root.query)
+      if (fuzzy && fuzzy.autoMatch) {
+        // Rewrite the field to the candidate so the user can see what
+        // we fetched, keep it marked "auto", and fetch it. The next
+        // round will see isAutoMatched === true on any further 404.
+        // programmaticEdit suppresses applyEdited's user-reset clauses
+        // while the field is being updated by us, not the user.
+        root.isAutoMatched = true
+        root.programmaticEdit = true
+        searchField.text = fuzzy.autoMatch
+        root.query = fuzzy.autoMatch
+        root.programmaticEdit = false
+        root.runLookup()
+        return
+      }
+      if (fuzzy && fuzzy.alternatives && fuzzy.alternatives.length > 0) {
+        root.suggestions = fuzzy.alternatives
+        root.status = "suggestions"
+        root.statusMessage = "no definition found for \"" + root.originalQuery + "\""
+      } else {
+        root.status = "notfound"
+        root.statusMessage = "no definition found for \"" + root.originalQuery + "\""
+      }
+    } else {
+      root.status = "error"
+      root.statusMessage = (result && result.error) || "could not look up the word"
+    }
   }
 
   // The grammar of "search" — Enter fires immediately; typing clears any
@@ -203,16 +390,24 @@ Panel {
     }
   }
 
-  // Curl process. Curl exits 22 on the not-found path (HTTP 404), which
-  // is not a network error from the user's perspective; the response body
-  // carries the API's own message, so we always try to parse it.
+  // Lookup process. Each adapter in the chain gets one run of this process:
+  // curl for the network adapters, gzip for the local one. Curl exits 22
+  // on the not-found path (HTTP 404), which is not a network error from
+  // the user's perspective; the response body carries the API's own
+  // message, so we always try to parse stdout first.
   Process {
     id: lookupProc
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         if (root.status !== "loading") return
-        var result = Model.parseResponse(text, root.language)
+        var adapter = root.adapterQueue[root.adapterIndex]
+        var result = null
+        try {
+          result = adapter.parse(text, root.query, root.language)
+        } catch (e) {
+          console.warn("omarchy-dictionary: adapter", adapter && adapter.id, "parse failed:", e)
+        }
         if (result && result.ok) {
           root.entry = result.entry
           root.variants = result.variants || 0
@@ -220,51 +415,13 @@ Panel {
           root.statusMessage = ""
           // originalQuery stays put when isAutoMatched is true so the
           // result body can render "showing 'X' for 'Y'".
-        } else if (result && (result.kind === "notfound" || result.kind === "invalid" || result.kind === "empty")) {
-          // Fuzzy recovery covers more than the explicit notfound body —
-          // the Free Dictionary API has been observed returning HTTP 502
-          // (Cloudflare error page) for typos instead of 404, which the
-          // parser surfaces as `invalid`/`empty`. Trying fuzzy in those
-          // cases saves a user round-trip. Genuine network failures fall
-          // through to the error branch below.
-          root.entry = null
-          if (root.isAutoMatched) {
-            // Recovery round tripped without finding a working word —
-            // don't loop, just show the notfound state.
-            root.originalQuery = ""
-            root.isAutoMatched = false
-            root.status = "notfound"
-            root.statusMessage = "no definition found"
-            return
-          }
-          root.originalQuery = root.query
-          var fuzzy = Model.fuzzyMatch(root.query)
-          if (fuzzy && fuzzy.autoMatch) {
-            // Rewrite the field to the candidate so the user can see what
-            // we fetched, keep it marked "auto", and fetch it. The next
-            // round will see isAutoMatched === true on any further 404.
-            // programmaticEdit suppresses applyEdited's user-reset clauses
-            // while the field is being updated by us, not the user.
-            root.isAutoMatched = true
-            root.programmaticEdit = true
-            searchField.text = fuzzy.autoMatch
-            root.query = fuzzy.autoMatch
-            root.programmaticEdit = false
-            root.runLookup()
-            return
-          }
-          if (fuzzy && fuzzy.alternatives && fuzzy.alternatives.length > 0) {
-            root.suggestions = fuzzy.alternatives
-            root.status = "suggestions"
-            root.statusMessage = "no definition found for \"" + root.originalQuery + "\""
-          } else {
-            root.status = "notfound"
-            root.statusMessage = "no definition found for \"" + root.originalQuery + "\""
-          }
+        } else if (root.tryNextAdapter()) {
+          // A miss or failure in one adapter falls through to the next —
+          // e.g. a word missing from the local Webster's is retried
+          // against Wiktionary when online.
+          return
         } else {
-          root.entry = null
-          root.status = "error"
-          root.statusMessage = (result && result.error) || "could not look up the word"
+          root.onAdapterChainExhausted(result)
         }
       }
     }
@@ -274,11 +431,13 @@ Panel {
     }
     onExited: function(exitCode) {
       if (root.status !== "loading") return
-      // The not-found branch usually comes back via stdout (the API
-      // returns a JSON error body on 404), and we already handled it.
-      // This is the catch-all for the times we never get that body —
-      // DNS, TLS, refused connection. Curl's HTTP 404 exit (22) lands
-      // here with no parsed body, so surface it as a fetch error.
+      // Stale exit: the chain already advanced and restarted the process
+      // for the next adapter (its onStreamFinished ran first).
+      if (lookupProc.running) return
+      // The process died without parseable stdout — DNS/TLS/refused
+      // connection for curl, a missing data file for gzip. Advance the
+      // chain; only when every adapter has failed do we surface the error.
+      if (root.tryNextAdapter()) return
       root.entry = null
       root.status = "error"
       root.statusMessage = "could not reach the dictionary service"
@@ -292,6 +451,12 @@ Panel {
     interval: root.searchDelayMs
     repeat: false
     onTriggered: runLookup()
+  }
+
+  TextEdit {
+    id: clipboardProxy
+    visible: false
+    readOnly: true
   }
 
   onOpenedChanged: if (opened) refreshFocus()
@@ -310,7 +475,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: searchField.activeFocus
+      blocked: searchField.activeFocus || !keyCatcher.activeFocus
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
@@ -364,6 +529,7 @@ Column {
 
             Text {
               text: {
+                if (root.copyNotice !== "") return root.copyNotice
                 if (root.status === "ok" && root.entry) {
                   var parts = root.heroSummary
                   var suffix = root.variants > 1 ? " · " + root.variants + " entries" : ""
@@ -375,7 +541,7 @@ Column {
                 return "look up a word"
               }
               textFormat: Text.PlainText
-              color: Qt.darker(root.contentForeground, 1.4)
+              color: root.copyNotice !== "" ? Color.accent : Qt.darker(root.contentForeground, 1.4)
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -622,6 +788,9 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.3)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
+                // Long queries would otherwise run past the panel edge.
+                width: parent.width - Style.space(18) - parent.spacing
+                elide: Text.ElideMiddle
                 anchors.verticalCenter: parent.verticalCenter
               }
             }
@@ -639,7 +808,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
@@ -683,7 +852,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
@@ -694,7 +863,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.5)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
             }
 
@@ -711,7 +880,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.0)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.body
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
 
               Text {
@@ -721,7 +890,7 @@ Column {
                 color: Qt.darker(root.contentForeground, 1.5)
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
               }
             }
           }
@@ -739,59 +908,111 @@ Column {
           // doesn't evaluate the .word property on a null entry — that
           // pattern raises "Cannot read property 'word' of null" in QML
           // because it pre-evaluates both sides of `?:`.
-          Text {
+          TextEdit {
             width: parent.width
             visible: root.isAutoMatched && root.originalQuery !== "" && root.entry !== null
             text: root.autoMatchedNote()
-            textFormat: Text.PlainText
+            textFormat: TextEdit.PlainText
+            readOnly: true
+            selectByMouse: true
+            cursorVisible: false
+            activeFocusOnPress: true
             color: Qt.darker(root.contentForeground, 1.4)
+            selectionColor: Color.accent
+            selectedTextColor: Color.accentText || root.contentForeground
             font.family: root.contentFontFamily
             font.pixelSize: Style.font.caption
             font.italic: true
-            wrapMode: Text.WordWrap
+            wrapMode: TextEdit.Wrap
+            Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
           }
 
-          Row {
+          Item {
             width: parent.width
-            spacing: Style.space(10)
+            implicitHeight: Math.max(wordRow.implicitHeight, copyEntryBtn.implicitHeight)
 
-            Text {
-              id: wordText
-              text: root.entryWord()
-              textFormat: Text.PlainText
-              color: root.contentForeground
-              font.family: root.contentFontFamily
-              font.pixelSize: Style.font.display
-              font.bold: true
-              elide: Text.ElideRight
-              width: parent.width - phoneticLabel.width - sourceTag.width - Style.space(20)
+            // Headword on its own line, phonetic + source tag underneath.
+            // Everything is capped to the space left of the copy button so a
+            // long word, IPA string, or source label can't overflow the row.
+            Column {
+              id: wordRow
+              anchors.left: parent.left
+              anchors.right: copyEntryBtn.left
+              anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              TextEdit {
+                id: wordText
+                text: root.entryWord()
+                textFormat: TextEdit.PlainText
+                readOnly: true
+                selectByMouse: true
+                cursorVisible: false
+                activeFocusOnPress: true
+                color: root.contentForeground
+                selectionColor: Color.accent
+                selectedTextColor: Color.accentText || root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.display
+                font.bold: true
+                // TextEdit can't elide; wrap long headwords instead.
+                width: parent.width
+                wrapMode: TextEdit.WrapAnywhere
+                Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
+              }
+
+              Row {
+                id: metaRow
+                width: parent.width
+                spacing: Style.space(10)
+                // Check the text, not the children's visible: a child of a
+                // hidden Row reports visible=false, so that would never recover.
+                visible: phoneticLabel.text !== "" || sourceTag.text !== ""
+
+                Text {
+                  id: phoneticLabel
+                  text: root.entryPhonetic()
+                  textFormat: Text.PlainText
+                  color: Qt.darker(root.contentForeground, 1.3)
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.body
+                  font.italic: true
+                  elide: Text.ElideRight
+                  width: Math.min(implicitWidth, Math.max(0, metaRow.width
+                    - (sourceTag.visible ? sourceTag.width + metaRow.spacing : 0)))
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: text !== ""
+                }
+
+                // Small muted source tag (e.g. "Wiktionary") to make it obvious
+                // which data source filled the panel.
+                Text {
+                  id: sourceTag
+                  text: root.entry ? Model.sourceLabel(entry) : ""
+                  textFormat: Text.PlainText
+                  color: Qt.darker(root.contentForeground, 1.55)
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.caption
+                  font.italic: true
+                  elide: Text.ElideRight
+                  width: Math.min(implicitWidth, metaRow.width)
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: text !== ""
+                }
+              }
             }
 
-            Text {
-              id: phoneticLabel
-              text: root.entryPhonetic()
-              textFormat: Text.PlainText
-              color: Qt.darker(root.contentForeground, 1.3)
-              font.family: root.contentFontFamily
-              font.pixelSize: Style.font.body
-              font.italic: true
+            Button {
+              id: copyEntryBtn
+              anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              visible: text !== ""
-            }
-
-            // Small muted source tag (e.g. "Wiktionary") to make it obvious
-            // which data source filled the panel.
-            Text {
-              id: sourceTag
-              text: root.entry ? Model.sourceLabel(entry) : ""
-              textFormat: Text.PlainText
-              color: Qt.darker(root.contentForeground, 1.55)
-              font.family: root.contentFontFamily
-              font.pixelSize: Style.font.caption
-              font.italic: true
-              anchors.verticalCenter: parent.verticalCenter
-              visible: text !== ""
+              iconText: root.entryCopied ? "󰄬" : "󰆏"
+              tooltipText: root.entryCopied ? "Copied full entry" : "Copy full entry"
+              foreground: root.entryCopied ? Color.accent : root.contentForeground
+              horizontalPadding: Style.space(6)
+              verticalPadding: Style.space(4)
+              onClicked: root.copyEntry()
             }
           }
 
@@ -819,14 +1040,21 @@ Column {
                 model: root.entry ? root.entry.meanings : []
 
                 Column {
+                  id: meaningBlock
                   required property var modelData
                   required property int index
+                  readonly property string partOfSpeech: modelData.partOfSpeech || ""
+                  readonly property int meaningIndex: index
                   width: parent.width
                   spacing: Style.space(6)
 
                   Row {
                     width: parent.width
                     spacing: Style.space(8)
+                    // Some offline entries never declare a part of speech
+                    // (letters, prefixes) — render their definitions with
+                    // no header instead of an empty gold label.
+                    visible: modelData.partOfSpeech !== ""
 
                     Text {
                       text: modelData.partOfSpeech
@@ -854,6 +1082,7 @@ Column {
                     Column {
                       required property var modelData
                       required property int index
+                      readonly property string defKey: meaningBlock.meaningIndex + "_" + index
                       width: parent.width
                       spacing: Style.space(2)
 
@@ -872,52 +1101,95 @@ Column {
                           anchors.topMargin: 2
                         }
 
-                        Text {
-                          width: parent.width - Style.space(20) - Style.space(8)
+                        TextEdit {
+                          id: defTextEdit
+                          width: parent.width - Style.space(20) - Style.space(8) - (copyDefBtn.implicitWidth + Style.space(6))
                           text: modelData.definition
-                          textFormat: Text.PlainText
+                          textFormat: TextEdit.PlainText
+                          readOnly: true
+                          selectByMouse: true
+                          cursorVisible: false
+                          activeFocusOnPress: true
                           color: root.contentForeground
+                          selectionColor: Color.accent
+                          selectedTextColor: Color.accentText || root.contentForeground
                           font.family: root.contentFontFamily
                           font.pixelSize: Style.font.body
-                          wrapMode: Text.WordWrap
+                          wrapMode: TextEdit.Wrap
+                          anchors.top: parent.top
+                          Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
+                        }
+
+                        Button {
+                          id: copyDefBtn
+                          anchors.top: parent.top
+                          iconText: (root.copiedDefKey === defKey) ? "󰄬" : "󰆏"
+                          tooltipText: (root.copiedDefKey === defKey) ? "Copied" : "Copy definition"
+                          foreground: (root.copiedDefKey === defKey) ? Color.accent : Qt.darker(root.contentForeground, 1.5)
+                          horizontalPadding: Style.space(4)
+                          verticalPadding: Style.space(2)
+                          fontSize: Style.font.caption
+                          iconSize: Style.font.caption
+                          onClicked: root.copyDefinition(root.entryWord(), meaningBlock.partOfSpeech, modelData.definition, modelData.example, defKey)
                         }
                       }
 
-                      Text {
+                      TextEdit {
                         width: parent.width - Style.space(20) - Style.space(8)
                         x: Style.space(20) + Style.space(8)
                         visible: modelData.example !== ""
                         text: "\"" + modelData.example + "\""
-                        textFormat: Text.PlainText
+                        textFormat: TextEdit.PlainText
+                        readOnly: true
+                        selectByMouse: true
+                        cursorVisible: false
+                        activeFocusOnPress: true
                         color: Qt.darker(root.contentForeground, 1.3)
+                        selectionColor: Color.accent
+                        selectedTextColor: Color.accentText || root.contentForeground
                         font.family: root.contentFontFamily
                         font.pixelSize: Style.font.caption
                         font.italic: true
-                        wrapMode: Text.WordWrap
+                        wrapMode: TextEdit.Wrap
+                        Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
                       }
                     }
                   }
 
-                  Text {
+                  TextEdit {
                     visible: modelData.synonyms.length > 0
                     width: parent.width
                     text: "synonyms: " + modelData.synonyms.join(", ")
-                    textFormat: Text.PlainText
+                    textFormat: TextEdit.PlainText
+                    readOnly: true
+                    selectByMouse: true
+                    cursorVisible: false
+                    activeFocusOnPress: true
                     color: Qt.darker(root.contentForeground, 1.5)
+                    selectionColor: Color.accent
+                    selectedTextColor: Color.accentText || root.contentForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
+                    wrapMode: TextEdit.Wrap
+                    Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
                   }
 
-                  Text {
+                  TextEdit {
                     visible: modelData.antonyms.length > 0
                     width: parent.width
                     text: "antonyms: " + modelData.antonyms.join(", ")
-                    textFormat: Text.PlainText
+                    textFormat: TextEdit.PlainText
+                    readOnly: true
+                    selectByMouse: true
+                    cursorVisible: false
+                    activeFocusOnPress: true
                     color: Qt.darker(root.contentForeground, 1.5)
+                    selectionColor: Color.accent
+                    selectedTextColor: Color.accentText || root.contentForeground
                     font.family: root.contentFontFamily
                     font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
+                    wrapMode: TextEdit.Wrap
+                    Keys.onEscapePressed: function(event) { root.close(); event.accepted = true; }
                   }
                 }
               }
@@ -936,13 +1208,21 @@ Column {
         // Install. Status comes from the host BarWidget
         // (installStatus/installMessage) which runs the mkdir/cmp/install
         // stages shell-free.
+        //
+        // The footer (and its separator) hide once the script is confirmed
+        // installed — either installed this session or verified up-to-date
+        // by the startup check — so the prompt doesn't linger after
+        // install (issue #9). It stays visible while idle/working/error so
+        // progress, failure messages, and retry remain reachable.
         PanelSeparator {
           foreground: root.contentForeground
+          visible: !root.hotkeyScriptInstalled
         }
 
         Column {
           width: parent.width
           spacing: Style.space(6)
+          visible: !root.hotkeyScriptInstalled
 
           Row {
             width: parent.width
@@ -992,6 +1272,18 @@ Column {
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
           }
+        }
+
+        // ---------- Build version ----------
+        // Right-aligned so it sits in the popup's bottom-right corner and
+        // never shifts as the result body changes above it.
+        Text {
+          anchors.right: parent.right
+          text: root.buildVersion
+          textFormat: Text.PlainText
+          color: Qt.darker(root.contentForeground, 1.8)
+          font.family: root.contentFontFamily
+          font.pixelSize: Style.font.caption
         }
       }
     }

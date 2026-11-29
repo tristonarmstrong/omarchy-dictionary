@@ -3,15 +3,21 @@
 # dictionary plugin with it. Designed to be bound to a global hotkey.
 #
 # Reads the primary selection (highlighted text, the X11/Wayland "middle-click
-# paste" buffer) first; falls back to the regular clipboard if empty. Pulls
-# the first alphabetic word out of whatever was selected so multi-word or
-# punctuated selections still produce a clean lookup target.
+# paste" buffer) first; falls back to the regular clipboard if empty. Short
+# phrases are looked up whole ("yak shaving"); longer or punctuated
+# selections fall back to their first word (see extract_word).
 #
 # Tested in isolation via tests/lookup.test.js — the pure helpers below are
 # extracted into the `dictionary_lookup_extract_word` function so the test
 # harness can exercise them without an X server or running shell.
 
 set -euo pipefail
+
+# grep -P only enters UTF-8 mode under a UTF-8 locale. Under LC_ALL=C the
+# \p{L} below degrades to byte matching and returns mojibake — "café" comes
+# back as "caf\xc3", a word nothing will ever match — without erroring. The
+# hotkey must not depend on what the compositor happens to export.
+export LC_ALL=C.UTF-8
 
 # wayland_display
 #   Hyprland doesn't export WAYLAND_DISPLAY to commands it spawns (unlike
@@ -31,10 +37,51 @@ wayland_display() {
 }
 
 # extract_word <string>
-#   Returns the first run of ASCII letters in $1, or empty string if none.
-#   Pure function — no I/O, no side effects.
+#   Returns the lookup target for a selection, or empty string if it holds no
+#   letters. Pure function — no I/O, no side effects.
+#
+#   Short phrases pass through whole so idioms resolve ("yak shaving",
+#   "kick the bucket", "well-known", "don't stop"). The selection is
+#   normalised first: whitespace runs (including newlines from multi-line
+#   highlights) collapse to one space, and anything before the first letter
+#   or after the last one — quotes, brackets, digits, trailing punctuation —
+#   is trimmed. What's left is a phrase if it is at most PHRASE_MAX_WORDS
+#   space-separated words and PHRASE_MAX_CHARS characters, each word letters
+#   only, with hyphens/apostrophes allowed between letters (and apostrophes
+#   at a word's edge, for "rock 'n' roll").
+#
+#   Anything else (a sentence, a comma list, CJK brackets or separators)
+#   falls back to the first run of letters, which was the only behaviour
+#   before phrases: 「字典」的用法 -> 字典, アンドレ・ジード -> アンドレ.
+#
+#   "Letters" are \p{L} plus combining marks \p{M}. Without \p{M}, scripts
+#   that write vowels as combining signs got cut mid-word (हिन्दी -> ह).
+#   \p{L} rather than [a-zA-Z] keeps CJK, Greek, Cyrillic, Arabic, Hebrew and
+#   accented Latin working. The katakana prolonged sound mark U+30FC is Lm,
+#   so コーヒー survives intact.
+#
+#   Limitation: scripts without word delimiters (CJK, Thai) have no boundary
+#   to find, so a contiguous span is sent as-is. Selecting a term works;
+#   selecting a sentence sends the sentence and Wiktionary misses.
+PHRASE_MAX_WORDS=6
+PHRASE_MAX_CHARS=64
+
 extract_word() {
-  printf '%s' "${1:-}" | grep -oP '[a-zA-Z]+' | head -n1 || true
+  local letter='[\p{L}\p{M}]'
+  local apos="['\x{2019}]"
+  local word="${apos}?${letter}+(?:['\x{2019}-]${letter}+)*${apos}?"
+  local s
+  s=$(printf '%s' "${1:-}" | tr -s '[:space:]' ' ')
+  s=$(grep -oP "${letter}(?:.*${letter})?" <<<"$s" | head -n1 || true)
+  [[ -z "$s" ]] && return 0
+
+  if (( ${#s} <= PHRASE_MAX_CHARS )) &&
+     grep -qP "^${word}(?: ${word}){0,$((PHRASE_MAX_WORDS - 1))}\$" <<<"$s"; then
+    printf '%s' "$s"
+    return 0
+  fi
+
+  grep -oP "${letter}+" <<<"$s" | head -n1 || true
 }
 
 # read_selection
@@ -50,7 +97,7 @@ read_selection() {
   printf '%s' "$sel"
 }
 
-# Main: with a selection → search the extracted word. Without one → just
+# Main: with a selection → search the extracted word or phrase. Without one → just
 # open the popup so the user can type. -q keeps the hotkey silent on
 # failure (shell not running, plugin disabled, etc.).
 word=$(extract_word "$(read_selection)")
