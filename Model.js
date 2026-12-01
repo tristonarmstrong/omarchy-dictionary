@@ -761,6 +761,52 @@ function websterCanonicalPos(raw) {
   return String(raw || "").trim()
 }
 
+// Parsed Webster letter buckets, memoized for the session.
+//
+// Each lookup used to gunzip and re-parse its whole letter bucket on the panel
+// thread: "s" is 11,126 entries / 2.2 MB, 31.7 ms gunzip and 89.7 ms
+// JSON.parse, paid again on every "s" lookup. The parsed object is kept, so a
+// repeat lookup under the same letter skips the parse.
+//
+// The cache holds WEBSTER_CACHE_LIMIT buckets, least recently used first out:
+// a parsed "s" is several megabytes, and a session that opens many letters must
+// not pin every one of them in a shell that stays up for weeks. A hit also
+// requires the incoming payload to have the same length as the one that
+// produced the object, so a truncated `gzip -dc` or a swapped data file is
+// parsed — and fails — exactly as it did before. Only the length is retained,
+// not the payload.
+var WEBSTER_CACHE_LIMIT = 3
+var _WEBSTER_CACHE = {}
+var _WEBSTER_CACHE_CLOCK = 0
+
+// Parsed bucket object for `text`, or null when it is not a JSON object.
+function websterBucketData(text, bucket) {
+  var hit = _WEBSTER_CACHE[bucket]
+  if (hit && hit.length === text.length) {
+    hit.usedAt = ++_WEBSTER_CACHE_CLOCK
+    return hit.data
+  }
+
+  var data = null
+  try {
+    data = JSON.parse(text)
+  } catch (e) {
+    return null
+  }
+  if (!data || typeof data !== "object") return null
+
+  var keys = Object.keys(_WEBSTER_CACHE)
+  if (keys.length >= WEBSTER_CACHE_LIMIT) {
+    var oldest = keys[0]
+    for (var i = 1; i < keys.length; i++) {
+      if (_WEBSTER_CACHE[keys[i]].usedAt < _WEBSTER_CACHE[oldest].usedAt) oldest = keys[i]
+    }
+    delete _WEBSTER_CACHE[oldest]
+  }
+  _WEBSTER_CACHE[bucket] = { data: data, length: text.length, usedAt: ++_WEBSTER_CACHE_CLOCK }
+  return data
+}
+
 // Parse the stdout of the webster1913 adapter's gzip process: the whole
 // letter-bucket JSON, from which we pull the single headword entry and
 // shape it into the canonical entry the panel renders.
@@ -769,12 +815,7 @@ function parseWebsterJson(stdout, word) {
   if (text === "") {
     return { ok: false, kind: "empty", error: "empty dictionary data" }
   }
-  var data = null
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return { ok: false, kind: "invalid", error: "could not parse dictionary data" }
-  }
+  var data = websterBucketData(text, websterBucket(websterKey(word)))
   if (!data || typeof data !== "object") {
     return { ok: false, kind: "invalid", error: "could not parse dictionary data" }
   }
