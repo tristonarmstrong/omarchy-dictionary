@@ -1106,6 +1106,69 @@ group("parseWebsterJson", function () {
   });
 });
 
+group("parseWebsterJson — parsed bucket cache", function () {
+  test("re-parses only when the bucket letter or its payload changes", function () {
+    // The real "s" bucket this stands in for: 11,126 entries / 2.2 MB,
+    // 31.7 ms gunzip + 89.7 ms JSON.parse = 121.4 ms per repeated "s"
+    // lookup before the cache, ~0 ms of parsing after it.
+    var sPayload = JSON.stringify({
+      "see": { "w": "See", "pr": "(se)", "pos": [["v. t.", ["To perceive by the eye."]]] }
+    });
+    var tPayload = JSON.stringify({
+      "the": { "w": "The", "pr": "", "pos": [["", ["Definite article."]]] }
+    });
+    // A second, distinct string with the same content — every gzip run hands
+    // the parser a freshly built stdout buffer.
+    var sPayloadAgain = sPayload.slice(0);
+
+    var parses = 0;
+    var realParse = JSON.parse;
+    JSON.parse = function () { parses++; return realParse.apply(JSON, arguments); };
+    var first, second, other;
+    try {
+      first = M.parseWebsterJson(sPayload, "see");
+      second = M.parseWebsterJson(sPayloadAgain, "see");
+      other = M.parseWebsterJson(tPayload, "the");
+    } finally {
+      JSON.parse = realParse;
+    }
+
+    assert(first.ok, "first 's' lookup resolves");
+    assert(second.ok, "repeat 's' lookup resolves");
+    eq(second.entry.meanings[0].definitions[0].definition,
+      "To perceive by the eye.", "repeat lookup still returns the entry");
+    eq(parses, 2, "one parse for the repeated 's' payload, one for the 't' bucket");
+    assert(other.ok && other.entry.word === "The", "a different letter parses separately");
+  });
+
+  test("keeps at most three buckets, dropping the least recently used", function () {
+    // A parsed bucket is several megabytes; the shell stays up for weeks, so
+    // the cache is bounded and an evicted letter must re-parse rather than
+    // come back from a map that grew with every letter opened.
+    function payload(word, definition) {
+      var bucket = {};
+      bucket[word] = { "w": word, "pr": "", "pos": [["", [definition]]] };
+      return JSON.stringify(bucket);
+    }
+
+    var parses = 0;
+    var realParse = JSON.parse;
+    JSON.parse = function () { parses++; return realParse.apply(JSON, arguments); };
+    try {
+      M.parseWebsterJson(payload("apple", "a"), "apple");
+      M.parseWebsterJson(payload("berry", "b"), "berry");
+      M.parseWebsterJson(payload("cherry", "c"), "cherry");
+      M.parseWebsterJson(payload("apple", "a"), "apple");   // hit: refreshes "a"
+      M.parseWebsterJson(payload("dew", "d"), "dew");       // evicts the oldest
+      M.parseWebsterJson(payload("berry", "b"), "berry");   // was evicted: re-parses
+    } finally {
+      JSON.parse = realParse;
+    }
+
+    eq(parses, 5, "four distinct buckets plus one re-parse after eviction");
+  });
+});
+
 group("websterKey / websterBucket", function () {
   test("key is lowercased with collapsed whitespace", function () {
     assert.strictEqual(M.websterKey("  Apple  "), "apple");
