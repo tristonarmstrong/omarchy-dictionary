@@ -261,6 +261,50 @@ test("with whitespace-only selection: calls 'toggle'", () => {
   assert.strictEqual(result, "-q tristonarmstrong.dictionary toggle");
 });
 
+// ── read_selection — bounded selection read ──────────────────────────────────
+// Select All is one keypress away, so the primary selection can be megabytes;
+// wl-paste can also block for good when nothing owns the selection. The stub
+// emits 5 MiB and then holds its stdout open for 5 s, the way a wedged or
+// vanished selection owner does. Unbounded, read_selection reads all of it
+// (~5,242,880 bytes, ~5,000 ms); bounded it stops at 4096 bytes and the
+// `timeout 1` ceiling caps the wait.
+function callReadSelection(payload) {
+  var dir = fs.mkdtempSync(path.join(require("os").tmpdir(), "lookup-sel-"));
+  var payloadFile = path.join(dir, "selection.txt");
+  fs.writeFileSync(payloadFile, payload);
+  var wlPaste = path.join(dir, "wl-paste");
+  fs.writeFileSync(wlPaste,
+    "#!/bin/bash\n" +
+    "cat " + JSON.stringify(payloadFile) + "\n" +
+    "exec sleep 5\n");
+  fs.chmodSync(wlPaste, 0o755);
+
+  var outFile = path.join(dir, "out.txt");
+  var tmp = writeSourced("read_selection > " + JSON.stringify(outFile));
+  var env = Object.assign({}, process.env, {
+    PATH: dir + ":" + (process.env.PATH || ""),
+    WAYLAND_DISPLAY: "wayland-1"
+  });
+
+  var started = Date.now();
+  try {
+    execSync("bash " + tmp, { encoding: "utf8", env: env, timeout: 30000 });
+    return { bytes: fs.statSync(outFile).size, ms: Date.now() - started };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+group("read_selection — bounded selection read");
+
+test("a 5 MiB primary selection returns within 2 s and at most 4096 bytes", () => {
+  var r = callReadSelection("a".repeat(5 * 1024 * 1024));
+  var problems = [];
+  if (!(r.ms < 2000)) problems.push("took " + r.ms + " ms (expected < 2000)");
+  if (!(r.bytes <= 4096)) problems.push("returned " + r.bytes + " bytes (expected <= 4096)");
+  assert.strictEqual(problems.length, 0, problems.join("; "));
+});
+
 group("extract_word — non-Latin scripts");
 
 test("Chinese term is returned whole", () => {

@@ -88,11 +88,19 @@ extract_word() {
 #   Reads the Wayland primary selection (highlight), falling back to the
 #   clipboard. Returns empty string if both are empty. stderr from wl-paste
 #   (e.g. no compositor) is suppressed to keep the hotkey silent.
+#
+#   Both reads are bounded. `timeout 1` stops wl-paste when nothing answers
+#   (no selection owner, a wedged compositor), and `head -c 4096` keeps a huge
+#   highlight — a Select All of a whole document is one keypress away — from
+#   being read through the pipe; 4 KiB is far more than extract_word's
+#   64-character phrase ceiling, so no lookup input is lost. head closes the
+#   pipe early, so wl-paste's SIGPIPE exit is expected: `|| true` keeps
+#   `pipefail` from turning it into a failure.
 read_selection() {
   local sel
-  sel=$(WAYLAND_DISPLAY="$(wayland_display)" wl-paste -p --no-newline 2>/dev/null || true)
+  sel=$(WAYLAND_DISPLAY="$(wayland_display)" timeout 1 wl-paste -p --no-newline 2>/dev/null | head -c 4096 || true)
   if [[ -z "$sel" ]]; then
-    sel=$(WAYLAND_DISPLAY="$(wayland_display)" wl-paste --no-newline 2>/dev/null || true)
+    sel=$(WAYLAND_DISPLAY="$(wayland_display)" timeout 1 wl-paste --no-newline 2>/dev/null | head -c 4096 || true)
   fi
   printf '%s' "$sel"
 }
